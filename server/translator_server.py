@@ -47,18 +47,18 @@ HIST_KEEP = 12                   # prefix (and Ollama's KV cache) stays stable b
 
 
 class PriorityLock:
-    """One generation at a time (one model, one GPU). Replies you're waiting on (priority 0)
-    jump ahead of a backlog of incoming translations (priority 1)."""
+    """One generation at a time (one model, one GPU). Lower number goes first: replies you're
+    waiting on (0), incoming translations (1), then msglib's agent (2) and bulk import (3)."""
 
-    def __init__(self):
+    def __init__(self, levels=4):
         self.cv = threading.Condition()
         self.busy = False
-        self.waiting = [0, 0]
+        self.waiting = [0] * levels
 
     def acquire(self, prio):
         with self.cv:
             self.waiting[prio] += 1
-            while self.busy or (prio == 1 and self.waiting[0]):
+            while self.busy or any(self.waiting[:prio]):
                 self.cv.wait()
             self.waiting[prio] -= 1
             self.busy = True
@@ -70,6 +70,8 @@ class PriorityLock:
 
 
 GPU = PriorityLock()
+# Every caller must use the same context size, or Ollama reloads the model (seconds).
+NUM_CTX = 8192
 
 
 def log(*args):
@@ -98,7 +100,7 @@ def ollama_chat(system, user):
         "stream": False,
         "think": False,
         "keep_alive": -1,
-        "options": {"temperature": 0.2, "num_ctx": 4096},
+        "options": {"temperature": 0.2, "num_ctx": NUM_CTX},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -241,10 +243,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path != "/translate":
+        if self.path not in ("/translate", "/api/chat"):
             return self._send(404, {"error": "not found"})
         if not self._authed():
             return self._send(401, {"error": "bad token"})
+        if self.path == "/api/chat":
+            return self.proxy_chat()
         try:
             length = int(self.headers.get("Content-Length", 0))
             payload = json.loads(self.rfile.read(length) or b"{}")
@@ -254,6 +258,34 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # Ollama down, timeout, etc.
             log("error:", repr(e))
             self._send(502, {"error": str(e)})
+
+    def proxy_chat(self):
+        """Ollama's /api/chat for other local apps (msglib), queued behind live translations.
+        The model stays loaded with one context size, so nothing gets evicted or reloaded."""
+        prio = min(max(int(self.headers.get("X-Priority", 2)), 2), 3)
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        body["model"] = CFG["model"]
+        body["keep_alive"] = -1
+        body.setdefault("options", {})["num_ctx"] = NUM_CTX
+        req = urllib.request.Request(CFG["ollama_url"] + "/api/chat", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        GPU.acquire(prio)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                self.send_response(200)
+                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                self.end_headers()
+                while line := resp.readline():   # NDJSON when streaming: pass each chunk on
+                    self.wfile.write(line)
+                    self.wfile.flush()
+        except Exception as e:
+            log("proxy error:", repr(e))
+            try:
+                self._send(502, {"error": str(e)})
+            except OSError:
+                pass
+        finally:
+            GPU.release()
 
     def log_message(self, fmt, *args):
         pass
