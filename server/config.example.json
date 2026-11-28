@@ -1,0 +1,9 @@
+{
+  "host": "100.117.42.14",
+  "port": 8787,
+  "token": "change-me",
+  "model": "gemma4:12b",
+  "my_name": "Nate",
+  "my_gender": "male",
+  "their_gender": ""
+}

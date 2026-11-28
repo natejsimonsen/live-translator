@@ -1,0 +1,14 @@
+# Real message text and secrets: never commit
+server/cache.json
+server/config.json
+server/logs/
+*.log
+
+# Build output
+__pycache__/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+.DS_Store
